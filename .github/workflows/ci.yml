@@ -20,7 +20,7 @@ jobs:
     steps:
       - name: Install tools
         run: dnf -y install git make ShellCheck desktop-file-utils rpmlint
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: ShellCheck and desktop entry
         run: make lint
       - name: rpmlint spec
@@ -37,7 +37,7 @@ jobs:
     steps:
       - name: Install build tools
         run: dnf -y install git make rpm-build rpmlint 'dnf-command(builddep)'
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install build dependencies
         run: dnf -y builddep rex-wine.spec
       - name: Build RPM and SRPM
@@ -46,7 +46,7 @@ jobs:
           make rpm
       - name: rpmlint packages
         run: rpmlint -r tests/rpmlint-packages.conf build/rpmbuild/RPMS/*/*.rpm build/rpmbuild/SRPMS/*.rpm
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: rpms-fedora-${{ matrix.fedora }}
           path: |
@@ -64,7 +64,7 @@ jobs:
       matrix:
         fedora: ['45', rawhide]
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: rpms-fedora-${{ matrix.fedora }}
           path: rpms
@@ -73,7 +73,7 @@ jobs:
         run: dnf -y install rpms/RPMS/*/rex-wine-*.x86_64.rpm
       - name: Install test tools
         run: dnf -y install git mingw64-gcc socat
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           path: src
       - name: Wine smoke tests and launcher tests (installed RPM)
@@ -83,7 +83,7 @@ jobs:
           REX_WINE_DATADIR: /usr/share/rex-wine
           REX_WINE_TEST_LOGS: ${{ github.workspace }}/test-logs
         run: src/tests/run.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: test-logs-fedora-${{ matrix.fedora }}
@@ -96,7 +96,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: rpms-fedora-45
           path: rpms
