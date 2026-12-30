@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Rex (Windows)
+GenericName=Terminal
+Comment=Rex for Windows under Wine, using this machine's Rex server
+Exec=rex-wine %U
+Icon=rex-wine
+Terminal=false
+Categories=System;TerminalEmulator;
+StartupWMClass=rexapp.exe

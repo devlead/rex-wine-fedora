@@ -1,0 +1,10 @@
+﻿{
+  "hosts": [
+    {"label": "Studio", "endpoints": ["rex-studio.example.ts.net"], "added_from": "Rex for Windows", "id": "host:0001", "updated_at": "2026-12-02T21:59:35Z"},
+    {"label": "This machine", "endpoints": ["https://rex-local.example.ts.net/"], "added_from": "Rex for Windows", "id": "host:0002"},
+    {"label": "From init.lua", "endpoints": ["rex-config.example.ts.net"], "id": "host:0003", "source": "init.lua:12"},
+    {"label": "Same host id", "endpoints": ["other-name.example.ts.net"], "id": "host:0004", "host_id": "local-host-id"},
+    {"label": "Build box", "endpoints": ["rex-build.example.ts.net", "unix:///tmp/rex.sock"], "added_from": "Rex for Windows", "id": "host:0005", "icon": "server"}
+  ],
+  "hash": "0000"
+}

@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Stand-in for the rex CLI in tests: answers server.status and records
+# hosts.put calls (one JSON per line) in $FAKE_REX_LOG.
+set -euo pipefail
+if [ "${1-}" = api ] && [ "${2-}" = call ]; then
+	case ${3-} in
+	server.status)
+		printf '{"host_id":"%s","tailscale":{"dns_name":"%s"}}\n' \
+			"${FAKE_REX_HOST_ID:-local-host-id}" "${FAKE_REX_DNS:-rex-local.example.ts.net}"
+		exit 0
+		;;
+	hosts.put)
+		printf '%s\n' "${4-}" >>"${FAKE_REX_LOG:?}"
+		echo '{}'
+		exit 0
+		;;
+	esac
+fi
+echo "fake-rex: unsupported: $*" >&2
+exit 1

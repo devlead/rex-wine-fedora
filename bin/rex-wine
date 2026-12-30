@@ -1,0 +1,337 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# rex-wine: Rex for Windows (rexapp.exe) under Fedora's Wine, using this
+# machine's native Linux Rex server through rex-bridge.exe.
+# A port of b0o/rex-wine-flake's launcher (pkgs/rex-wine/default.nix) for
+# Fedora's wine, DXVK and fonts. See README.md.
+set -euo pipefail
+
+LIBDIR=${REX_WINE_LIBDIR:-@LIBDIR@/rex-wine}
+DATADIR=${REX_WINE_DATADIR:-@DATADIR@/rex-wine}
+VERSION=@VERSION@
+
+data=${XDG_DATA_HOME:-$HOME/.local/share}/rex-wine
+app=$data/app/rexapp.exe
+shell=${REX_WINE_SHELL:-bash}
+fallback_fonts='Noto Sans Symbols 2, Noto Emoji, Symbola'
+
+export WINEPREFIX=$data/prefix
+rexdir=$WINEPREFIX/drive_c/users/${USER:-$(id -un)}/AppData/Local/Superlogical/Rex
+
+die() { echo "rex-wine: $*" >&2; exit 1; }
+warn() { echo "rex-wine: $*" >&2; }
+
+usage() {
+	cat <<EOF
+rex-wine $VERSION - Rex for Windows under Wine, using this machine's Rex server
+
+Usage:
+  rex-wine [APP ARGS...]           start Rex
+  rex-wine install-app FILE        install or update rexapp.exe (and its icons)
+  rex-wine import-config FILE      merge a config.ini copied from Rex for Windows
+  rex-wine import-hosts [--dry-run] FILE
+                                   add saved hosts from a Windows 'rex api call
+                                   hosts.list' export to this machine's server
+  rex-wine --stop                  stop Wine in the rex-wine prefix
+  rex-wine --wine ARGS...          run wine in the prefix (e.g. --wine winecfg)
+  rex-wine --help | --version
+
+Environment (for one start):
+  REX_WINE_DRIVER=auto|wayland|x11   Wine display driver (default auto)
+  REX_WINE_SCALE=1.25                UI scale, as Wine's DPI
+  REX_WINE_SOCKET=PATH               Rex server socket
+  REX_WINE_HIDE_MAXIMIZED=0          don't hide the maximized state from Rex
+  REX_WINE_SHELL=NAME                shell for new terminals (default bash)
+
+State lives in $data.
+EOF
+}
+
+# Processes matching $1 that run in this prefix.
+prefix_pids() {
+	local pid
+	for pid in $(pgrep -f "$1" || true); do
+		if tr '\0' '\n' 2>/dev/null <"/proc/$pid/environ" | grep -qxF "WINEPREFIX=$WINEPREFIX"; then
+			echo "$pid"
+		fi
+	done
+}
+
+# ---------------------------------------------------------------- install-app
+cmd_install_app() {
+	local src=${1-}
+	[ -n "$src" ] || die "usage: rex-wine install-app FILE"
+	[ -f "$src" ] || die "$src: no such file"
+	head -c2 "$src" | grep -q '^MZ' || die "$src isn't a Windows executable"
+	if [ -n "$(prefix_pids 'rexapp\.exe')" ]; then
+		die "Rex is running; close it (or run rex-wine --stop) first"
+	fi
+	mkdir -p "$data/app"
+	install -m644 "$src" "$app.new"
+	mv -f "$app.new" "$app"
+	echo "installed $app"
+	echo "sha256 $(sha256sum "$app" | cut -d' ' -f1)"
+
+	# Icons for the desktop entry.
+	local tmp size f icons=${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor n=0
+	tmp=$(mktemp -d)
+	if wrestool -x -t 14 -n APPICON "$app" >"$tmp/app.ico" 2>/dev/null && [ -s "$tmp/app.ico" ] &&
+		icotool -x -o "$tmp" "$tmp/app.ico" 2>/dev/null; then
+		for f in "$tmp"/*.png; do
+			[ -e "$f" ] || continue
+			size=$(file -b "$f" | grep -oE '[0-9]+ x [0-9]+' | head -1 | tr -d ' ')
+			[ -n "$size" ] || continue
+			mkdir -p "$icons/$size/apps"
+			cp "$f" "$icons/$size/apps/rex-wine.png"
+			n=$((n + 1))
+		done
+		gtk-update-icon-cache -q "$icons" 2>/dev/null || true
+	fi
+	rm -rf "$tmp"
+	if [ "$n" -gt 0 ]; then
+		echo "installed $n icon sizes"
+	else
+		warn "no APPICON found; the menu entry keeps a generic icon"
+	fi
+}
+
+# -------------------------------------------------------------- import-config
+cmd_import_config() {
+	local src=${1-} dst=$rexdir/config.ini name
+	[ -n "$src" ] || die "usage: rex-wine import-config FILE"
+	[ -f "$src" ] || die "$src: no such file"
+	mkdir -p "$rexdir"
+	if [ -f "$dst" ]; then
+		cp "$dst" "$dst.bak-$(date +%Y%m%d-%H%M%S)"
+		echo "backed up the current config to $dst.bak-*"
+	fi
+	# Drop comments, the Windows bundled server's Tailscale node settings
+	# (this client uses the Linux server), and any Windows fallback fonts; set
+	# fonts that exist on Fedora and vsync off (less CPU under Wine).
+	sed '1s/^\xEF\xBB\xBF//; s/\r$//' "$src" | awk -v fb="$fallback_fonts" '
+		function top() { if (!topdone) { print "fallback_fonts = " fb; topdone = 1 } }
+		BEGIN {
+			print "# Imported by rex-wine import-config from a Rex for Windows config.ini."
+			print "# Left out: [server] tailscale_* (the Windows bundled server'"'"'s settings)."
+		}
+		/^[ \t]*[#;]/ || /^[ \t]*$/ { next }
+		/^[ \t]*\[/ {
+			top(); sec = $0; gsub(/[ \t]/, "", sec); print ""; print sec
+			if (sec == "[win32]") { print "vsync = false"; win32 = 1 }
+			next
+		}
+		{
+			key = $0; sub(/[ \t]*=.*/, "", key); sub(/^[ \t]+/, "", key)
+			if (sec == "[server]" && key ~ /^tailscale_/) next
+			if (sec == "[win32]" && key == "vsync") next
+			if (sec == "" && key == "fallback_fonts") next
+			print
+		}
+		END { top(); if (!win32) { print ""; print "[win32]"; print "vsync = false" } }
+	' >"$dst.new"
+	mv -f "$dst.new" "$dst"
+	echo "wrote $dst"
+	# Fonts named in the config must exist on Linux, or Rex draws no text.
+	while IFS= read -r name; do
+		case $name in "" | "Segoe UI") continue ;; esac # Segoe UI is mapped to Inter
+		if ! fc-list "$name" family | grep -q .; then
+			warn "font \"$name\" isn't installed; install it or change it in Rex's Settings"
+		fi
+	done < <(awk -F'=' '/^\[/ { exit } /^[ \t]*(font_family|ui_font_family)[ \t]*=/ {
+		v = $2; sub(/#.*/, "", v); gsub(/^[ \t]+|[ \t]+$/, "", v); print v }' "$dst")
+}
+
+# --------------------------------------------------------------- import-hosts
+cmd_import_hosts() {
+	local dry='' src status local_id local_dns host label n=0 skipped=0 failed=0
+	if [ "${1-}" = --dry-run ]; then dry=1; shift; fi
+	src=${1-}
+	[ -n "$src" ] || die "usage: rex-wine import-hosts [--dry-run] FILE"
+	[ -f "$src" ] || die "$src: no such file"
+	command -v rex >/dev/null || die "the rex command isn't installed"
+	status=$(rex api call server.status) || die "can't reach this machine's Rex server"
+	local_id=$(jq -r '.host_id // ""' <<<"$status")
+	local_dns=$(jq -r '.tailscale.dns_name // ""' <<<"$status")
+
+	while IFS= read -r host; do
+		label=$(jq -r '.label' <<<"$host")
+		if jq -e --arg id "$local_id" --arg dns "$local_dns" '
+			($id != "" and .host_id == $id) or
+			($dns != "" and any(.endpoints[]?; sub("^https?://"; "") | sub("/$"; "") == $dns))
+		' <<<"$host" >/dev/null; then
+			echo "skip   $label (this machine's own server)"
+			skipped=$((skipped + 1)); continue
+		fi
+		if jq -e '.source // empty' <<<"$host" >/dev/null; then
+			echo "skip   $label (declared in $(jq -r .source <<<"$host") on the other server)"
+			skipped=$((skipped + 1)); continue
+		fi
+		if [ -n "$dry" ]; then
+			echo "would  $label -> $(jq -r '.endpoints | join(", ")' <<<"$host")"
+			n=$((n + 1)); continue
+		fi
+		if rex api call hosts.put "$(jq -c '{host: ({label, endpoints} + (with_entries(select(.key == "id" or .key == "added_from" or .key == "icon" or .key == "host_id"))))}' <<<"$host")" >/dev/null; then
+			echo "added  $label"
+			n=$((n + 1))
+		else
+			warn "failed to add $label"
+			failed=$((failed + 1))
+		fi
+	done < <(sed '1s/^\xEF\xBB\xBF//' "$src" | jq -c '.hosts[]')
+	echo "${dry:+dry run: }$n to add, $skipped skipped, $failed failed"
+	[ "$failed" -eq 0 ]
+}
+
+# ---------------------------------------------------------------------- start
+cmd_start() {
+	local socket=${REX_WINE_SOCKET:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/rex/server.sock}
+	local driver sys32 winever regkey=v1 lock ready status=0 new
+
+	[ -f "$app" ] || die "Rex for Windows isn't installed; run: rex-wine install-app /path/to/rexapp.exe"
+	for f in rex-bridge.exe icu.dll normaliz.dll; do
+		[ -f "$LIBDIR/$f" ] || die "$LIBDIR/$f is missing; reinstall rex-wine"
+	done
+	[ -S "$socket" ] || die "no Rex server at $socket; start it with 'rex server start' (or set REX_WINE_SOCKET)"
+	if command -v vulkaninfo >/dev/null && ! vulkaninfo --summary >/dev/null 2>&1; then
+		warn "Vulkan reports no usable GPU, so DXVK may fail to draw; see README (Troubleshooting)"
+	fi
+
+	export WINEDEBUG=${WINEDEBUG:--all}
+	export DXVK_LOG_LEVEL=${DXVK_LOG_LEVEL:-none}
+	# No Linux menu entries, no Mono/Gecko prompts, no device mirroring drivers.
+	# Fedora's DXVK is a Wine builtin chosen through alternatives: d3d11,dxgi=b.
+	export WINEDLLOVERRIDES="winemenubuilder.exe=d;mscoree=;mshtml=;winebth.sys=d;winebus.sys=d;winehid.sys=d;wineusb.sys=d;d3d11,dxgi=b;icu=n"
+	# Set inside Rex terminals, where they point at that terminal's server.
+	unset REX_SERVER REX_SESSION REX_BLOCK REX_CLIENT REX_RUNTIME_DIR
+	# Rex asks icu.dll for the time zone; our stand-in reads TZ.
+	if [ -z "${TZ-}" ]; then
+		TZ=$(timedatectl show -p Timezone --value 2>/dev/null || true)
+		if [ -n "$TZ" ]; then export TZ; else unset TZ; fi
+	fi
+	mkdir -p "$data"
+
+	driver=${REX_WINE_DRIVER:-auto}
+	if [ "$driver" = auto ]; then
+		if [ -n "${WAYLAND_DISPLAY-}" ]; then driver=wayland
+		elif [ -n "${DISPLAY-}" ]; then driver=x11
+		else die "no Wayland or X11 display found"; fi
+	fi
+	case $driver in
+	wayland) [ -n "${WAYLAND_DISPLAY-}" ] || die "the wayland driver needs WAYLAND_DISPLAY"; unset DISPLAY ;;
+	x11) [ -n "${DISPLAY-}" ] || die "the x11 driver needs DISPLAY" ;;
+	*) die "REX_WINE_DRIVER must be auto, wayland or x11" ;;
+	esac
+	if [ "$(cat "$data/driver" 2>/dev/null)" != "$driver" ]; then
+		wineserver -k 2>/dev/null || true
+		wineserver -w 2>/dev/null || true
+		echo "$driver" >"$data/driver"
+	fi
+
+	# Create the prefix, or update it when Wine changes.
+	winever=$(wine --version)
+	if [ "$(cat "$data/wine" 2>/dev/null)" != "$winever" ] || [ ! -f "$WINEPREFIX/system.reg" ]; then
+		prefix_pids 'rex-bridge\.exe' | xargs -r kill || true
+		echo "rex-wine: preparing the Wine prefix in $WINEPREFIX" >&2
+		wineboot -u >"$data/wineboot.log" 2>&1
+		wineserver -w
+		echo "$winever" >"$data/wine"
+	fi
+
+	sys32=$WINEPREFIX/drive_c/windows/system32
+	# Seeded once; Rex and its Settings page own config.ini afterwards.
+	if [ ! -e "$rexdir/config.ini" ]; then
+		mkdir -p "$rexdir"
+		install -m644 "$DATADIR/initial-config.ini" "$rexdir/config.ini"
+	fi
+	# Rex checks on the Windows side that the shell's program exists; the
+	# session itself runs it on the Linux server.
+	command -v "$shell" >/dev/null || die "shell $shell isn't on PATH"
+	ln -sfn "$(command -v "$shell")" "$sys32/$shell.exe"
+	ln -sfn "$LIBDIR/icu.dll" "$sys32/icu.dll"
+	if [ "${REX_WINE_HIDE_MAXIMIZED:-1}" != 0 ]; then
+		ln -sfn "$LIBDIR/normaliz.dll" "$sys32/normaliz.dll"
+		WINEDLLOVERRIDES+=";normaliz=n"
+	else
+		WINEDLLOVERRIDES+=";normaliz=b"
+	fi
+
+	# Applied once per prefix.
+	if [ "$(cat "$data/registry" 2>/dev/null)" != "$regkey" ]; then
+		# Skip Rex's install-or-portable Setup page.
+		wine reg add 'HKCU\Software\Superlogical\Rex' /v InstallPrompted /t REG_DWORD /d 1 /f >/dev/null 2>&1
+		# Segoe UI, Rex's default UI font, isn't free.
+		wine reg add 'HKCU\Software\Wine\Fonts\Replacements' /v 'Segoe UI' /d 'Inter Variable' /f >/dev/null 2>&1
+		echo "$regkey" >"$data/registry"
+	fi
+
+	exec {lock}>"$data/launch.lock"
+	flock "$lock"
+
+	# Scale as Wine's DPI (96 = 100%); Wine reads it when it starts.
+	if [ -n "${REX_WINE_SCALE-}" ] && [ -z "$(prefix_pids 'rexapp\.exe')" ]; then
+		[[ $REX_WINE_SCALE =~ ^[1-5](\.[0-9]+)?$ ]] || die "REX_WINE_SCALE must be a number from 1 to 5"
+		new=$(awk -v s="$REX_WINE_SCALE" 'BEGIN { d = int(s * 96 + 0.5); print d < 96 ? 96 : d }')
+		if [ "$(cat "$data/dpi" 2>/dev/null)" != "$new" ]; then
+			wine reg add 'HKCU\Control Panel\Desktop' /v LogPixels /t REG_DWORD /d "$new" /f >/dev/null 2>&1
+			wineserver -k || true
+			wineserver -w
+			echo "$new" >"$data/dpi"
+		fi
+	fi
+
+	# One bridge serves every Rex in the prefix; it must run before Rex.
+	ready=$data/bridge.ready
+	rm -f "$ready"
+	setsid wine "$LIBDIR/rex-bridge.exe" --socket "$socket" --ready "Z:${ready//\//\\}" \
+		>>"$data/bridge.log" 2>&1 </dev/null &
+	for _ in $(seq 200); do
+		[ -e "$ready" ] && break
+		sleep 0.05
+	done
+	[ -e "$ready" ] || die "the bridge didn't start; see $data/bridge.log"
+	rm -f "$ready"
+
+	(
+		for _ in $(seq 200); do
+			[ -n "$(prefix_pids 'rexapp\.exe')" ] && break
+			sleep 0.05
+		done
+		flock -u "$lock"
+	) &
+
+	local flags=(
+		--config:win32.show_tray_icon=false
+		--config:win32.minimize_to_tray_on_quit=false
+		--config:shells.cmd.disabled=true
+		--config:shells.powershell.disabled=true
+		--config:shells.wsl.disabled=true
+		--config:shells.cmd_admin.disabled=true
+		--config:shells.powershell_admin.disabled=true
+		--config:shells.wsl_admin.disabled=true
+		"--config:default_shell=$shell"
+		"--config:shells.$shell.name=$shell"
+		"--config:shells.$shell.command=$shell"
+		--config:updates.check_frequency=manual
+		--config:updates.download_automatically=false
+		--config:updates.install_automatically=false
+	)
+	wine "$app" "${flags[@]}" "$@" || status=$?
+
+	# When the last Rex closes, stop the bridge.
+	flock "$lock"
+	if [ -z "$(prefix_pids 'rexapp\.exe')" ]; then
+		prefix_pids 'rex-bridge\.exe' | xargs -r kill || true
+	fi
+	return "$status"
+}
+
+case ${1-} in
+-h | --help) usage ;;
+--version) echo "rex-wine $VERSION" ;;
+--stop) exec wineserver -k ;;
+--wine) shift; exec wine "$@" ;;
+install-app) shift; cmd_install_app "$@" ;;
+import-config) shift; cmd_import_config "$@" ;;
+import-hosts) shift; cmd_import_hosts "$@" ;;
+*) cmd_start "$@" ;;
+esac
